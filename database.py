@@ -41,8 +41,13 @@ def _create_sync_connection():
 
         return libsql.connect(database=url, auth_token=token)
 
+    import socket
+
     import turso_serverless
 
+    # У turso_serverless нет таймаута в urlopen — ставим сокетный лимит,
+    # чтобы зависший HTTP-запрос не держал поток бесконечно.
+    socket.setdefaulttimeout(_remote_timeout())
     return turso_serverless.connect(url, auth_token=token)
 
 
@@ -175,7 +180,9 @@ async def init_db():
                 generations_left INTEGER DEFAULT 1,
                 last_reset TEXT,
                 subscription_until INTEGER DEFAULT 0,
-                processed_charge_ids TEXT DEFAULT '[]'
+                processed_charge_ids TEXT DEFAULT '[]',
+                referred_by BIGINT DEFAULT 0,
+                referral_reward_claimed INTEGER DEFAULT 0
             )
             """
         )
@@ -189,6 +196,31 @@ async def init_db():
                 post_text TEXT NOT NULL,
                 edits_count INTEGER DEFAULT 0,
                 created_at INTEGER DEFAULT 0
+            )
+            """
+        )
+
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promo_codes (
+                code TEXT PRIMARY KEY,
+                days INTEGER NOT NULL,
+                is_active INTEGER DEFAULT 1,
+                activations_limit INTEGER DEFAULT 0,
+                activations_count INTEGER DEFAULT 0,
+                created_by BIGINT,
+                created_at INTEGER DEFAULT 0
+            )
+            """
+        )
+
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promo_activations (
+                user_id BIGINT NOT NULL,
+                code TEXT NOT NULL,
+                activated_at INTEGER DEFAULT 0,
+                PRIMARY KEY (user_id, code)
             )
             """
         )
@@ -207,6 +239,10 @@ async def init_db():
             await db.execute("ALTER TABLE users ADD COLUMN subscription_until INTEGER DEFAULT 0")
         if "processed_charge_ids" not in columns:
             await db.execute("ALTER TABLE users ADD COLUMN processed_charge_ids TEXT DEFAULT '[]'")
+        if "referred_by" not in columns:
+            await db.execute("ALTER TABLE users ADD COLUMN referred_by BIGINT DEFAULT 0")
+        if "referral_reward_claimed" not in columns:
+            await db.execute("ALTER TABLE users ADD COLUMN referral_reward_claimed INTEGER DEFAULT 0")
 
         await db.commit()
 
@@ -228,15 +264,15 @@ async def get_or_create_user(user_id: int, username: str | None) -> dict:
 
     async with _connect_db() as db:
         async with db.execute(
-            "SELECT user_id, username, status, premium_until, generations_left, last_reset, subscription_until, processed_charge_ids FROM users WHERE user_id = ?",
+            "SELECT user_id, username, status, premium_until, generations_left, last_reset, subscription_until, processed_charge_ids, referred_by, referral_reward_claimed FROM users WHERE user_id = ?",
             (user_id,),
         ) as cursor:
             row = await cursor.fetchone()
 
         if row is None:
             await db.execute(
-                "INSERT INTO users (user_id, username, status, premium_until, generations_left, last_reset, subscription_until, processed_charge_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (user_id, username, 'free', 0, 1, today, 0, '[]'),
+                "INSERT INTO users (user_id, username, status, premium_until, generations_left, last_reset, subscription_until, processed_charge_ids, referred_by, referral_reward_claimed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, username, 'free', 0, 1, today, 0, '[]', 0, 0),
             )
             await db.commit()
             return {
@@ -248,10 +284,13 @@ async def get_or_create_user(user_id: int, username: str | None) -> dict:
                 "last_reset": today,
                 "subscription_until": 0,
                 "processed_charge_ids": [],
+                "referred_by": 0,
+                "referral_reward_claimed": 0,
             }
 
         (_, username_db, status, premium_until, generations_left,
-         last_reset, subscription_until, processed_charge_ids_raw) = row
+         last_reset, subscription_until, processed_charge_ids_raw,
+         referred_by, referral_reward_claimed) = row
 
         # Проверяем истёк ли платный статус (старый premium_until)
         is_premium_active = (premium_until or 0) > now or (subscription_until or 0) > now
@@ -289,6 +328,8 @@ async def get_or_create_user(user_id: int, username: str | None) -> dict:
             "last_reset": last_reset,
             "subscription_until": subscription_until,
             "processed_charge_ids": processed_ids,
+            "referred_by": referred_by or 0,
+            "referral_reward_claimed": referral_reward_claimed or 0,
         }
 
 
@@ -530,11 +571,169 @@ async def get_user_posts_count(user_id: int) -> int:
     return row[0] if row else 0
 
 
+async def attach_referrer(user_id: int, referrer_id: int) -> bool:
+    """Привязывает нового пользователя к пригласившему. Только один раз и не себя."""
+    if user_id == referrer_id:
+        return False
+
+    async with _connect_db() as db:
+        async with db.execute(
+            "SELECT referred_by FROM users WHERE user_id = ?",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or row[0]:
+            return False
+
+        async with db.execute(
+            "SELECT user_id FROM users WHERE user_id = ?",
+            (referrer_id,),
+        ) as cursor:
+            referrer = await cursor.fetchone()
+        if referrer is None:
+            return False
+
+        await db.execute(
+            "UPDATE users SET referred_by = ? WHERE user_id = ?",
+            (referrer_id, user_id),
+        )
+        await db.commit()
+        return True
+
+
+async def claim_referral_reward(user_id: int) -> int:
+    """После первой генерации помечает награду выданной. Возвращает id пригласившего или 0."""
+    async with _connect_db() as db:
+        async with db.execute(
+            "SELECT referred_by, referral_reward_claimed FROM users WHERE user_id = ?",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+
+        if row is None or not row[0] or row[1]:
+            return 0
+
+        referrer_id = row[0]
+        await db.execute(
+            "UPDATE users SET referral_reward_claimed = 1 WHERE user_id = ?",
+            (user_id,),
+        )
+        await db.commit()
+        return referrer_id
+
+
+async def add_generations(user_id: int, amount: int) -> None:
+    """Добавляет генерации сверх дневного лимита (реферальные бонусы)."""
+    if amount <= 0:
+        return
+
+    async with _connect_db() as db:
+        await db.execute(
+            "UPDATE users SET generations_left = COALESCE(generations_left, 0) + ? WHERE user_id = ?",
+            (amount, user_id),
+        )
+        await db.commit()
+
+
+async def create_promo_code(
+    code: str,
+    days: int,
+    created_by: int,
+    activations_limit: int = 0,
+) -> bool:
+    """Создаёт промокод. False, если код уже существует."""
+    code = code.strip().upper()
+
+    async with _connect_db() as db:
+        async with db.execute(
+            "SELECT code FROM promo_codes WHERE code = ?",
+            (code,),
+        ) as cursor:
+            if await cursor.fetchone() is not None:
+                return False
+
+        await db.execute(
+            "INSERT INTO promo_codes (code, days, is_active, activations_limit, activations_count, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (code, days, 1, activations_limit, 0, created_by, int(time.time())),
+        )
+        await db.commit()
+        return True
+
+
+async def activate_promo_code(code: str, user_id: int) -> tuple[str, int]:
+    """
+    Активирует промокод пользователю.
+    Возвращает (статус, дней): ok / not_found / inactive / already / exhausted.
+    activations_limit=0 означает безлимитное количество активаций.
+    """
+    code = code.strip().upper()
+    days = 0
+
+    async with _connect_db() as db:
+        async with db.execute(
+            "SELECT days, is_active, activations_limit, activations_count FROM promo_codes WHERE code = ?",
+            (code,),
+        ) as cursor:
+            promo = await cursor.fetchone()
+        if promo is None:
+            return "not_found", 0
+
+        promo_days, is_active, activations_limit, activations_count = promo
+        if not is_active:
+            return "inactive", 0
+        if activations_limit and activations_count >= activations_limit:
+            return "exhausted", 0
+
+        async with db.execute(
+            "SELECT user_id FROM promo_activations WHERE user_id = ? AND code = ?",
+            (user_id, code),
+        ) as cursor:
+            if await cursor.fetchone() is not None:
+                return "already", 0
+
+        await db.execute(
+            "INSERT INTO promo_activations (user_id, code, activated_at) VALUES (?, ?, ?)",
+            (user_id, code, int(time.time())),
+        )
+        await db.execute(
+            "UPDATE promo_codes SET activations_count = activations_count + 1 WHERE code = ?",
+            (code,),
+        )
+        await db.commit()
+        days = promo_days
+
+    await set_user_subscription_stars(user_id, days)
+    return "ok", days
+
+
+async def get_promo_codes(limit: int = 20) -> list:
+    """Список промокодов для админа, свежие сверху."""
+    async with _connect_db() as db:
+        async with db.execute(
+            "SELECT code, days, is_active, activations_limit, activations_count, created_by, created_at FROM promo_codes ORDER BY created_at DESC, code ASC LIMIT ?",
+            (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+    return [
+        {
+            "code": row[0],
+            "days": row[1],
+            "is_active": row[2],
+            "activations_limit": row[3],
+            "activations_count": row[4],
+            "created_by": row[5],
+            "created_at": row[6],
+        }
+        for row in rows
+    ]
+
+
 async def get_all_users() -> list:
     """Возвращает список всех пользователей для админа."""
     async with _connect_db() as db:
         async with db.execute(
-            "SELECT user_id, username, status, premium_until, generations_left, last_reset, subscription_until, processed_charge_ids FROM users ORDER BY user_id"
+            "SELECT user_id, username, status, premium_until, generations_left, last_reset, subscription_until, processed_charge_ids, referred_by, referral_reward_claimed FROM users ORDER BY user_id"
         ) as cursor:
             rows = await cursor.fetchall()
 
@@ -548,6 +747,8 @@ async def get_all_users() -> list:
             "last_reset": row[5],
             "subscription_until": row[6],
             "processed_charge_ids": json.loads(row[7]) if row[7] else [],
+            "referred_by": row[8] or 0,
+            "referral_reward_claimed": row[9] or 0,
         }
         for row in rows
     ]

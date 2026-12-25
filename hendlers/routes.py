@@ -36,6 +36,12 @@ from database import (
     update_post_text,
     get_user_posts,
     get_user_posts_count,
+    attach_referrer,
+    claim_referral_reward,
+    add_generations,
+    create_promo_code,
+    activate_promo_code,
+    get_promo_codes,
 )
 from system_prompt import SYSTEM_PROMPT
 
@@ -92,6 +98,8 @@ POST_TONES = {
 }
 
 PAYMENT_PROVIDER_TOKEN = os.getenv("PAYMENT_PROVIDER_TOKEN", "")
+
+BOT_USERNAME = (os.getenv("BOT_USERNAME") or "PostCraft_SaaS_bot").lstrip("@")
 
 router = Router()
 
@@ -194,6 +202,19 @@ def strip_html_text(text: str) -> str:
     plain = re.sub(r"[ \t]+", " ", plain)
     plain = re.sub(r"\n{3,}", "\n\n", plain)
     return plain.strip()
+
+
+def _referral_link(user_id: int) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
+
+
+def _with_footer(post_text: str, is_free: bool) -> str:
+    """Добавляет подпись в бесплатные посты (вирусный рост). Premium и админам — без подписи."""
+    if not is_free:
+        return post_text
+    if f"t.me/{BOT_USERNAME}" in post_text or f"@{BOT_USERNAME}" in post_text:
+        return post_text
+    return post_text.rstrip() + f"\n\n✍️ Сгенерировано в [@{BOT_USERNAME}](https://t.me/{BOT_USERNAME})"
 
 
 def get_post_actions_keyboard(post_id: int, post_text: str) -> InlineKeyboardMarkup:
@@ -529,6 +550,15 @@ async def _generate_with_model(user_content: str) -> str:
 async def cmd_start(message: Message):
     await get_or_create_user(message.from_user.id, message.from_user.username)
 
+    args = message.text.split(maxsplit=1) if message.text else []
+    if len(args) > 1 and args[1].startswith("ref_"):
+        try:
+            referrer_id = int(args[1][4:])
+        except ValueError:
+            referrer_id = 0
+        if referrer_id:
+            await attach_referrer(message.from_user.id, referrer_id)
+
     welcome_text = (
         "👋 <b>Привет,</b> " + message.from_user.first_name + "!\n\n"
         "<b>PostCraftAIBot</b> — твой личный ИИ-копирайтер для Telegram-каналов. 🚀\n\n"
@@ -550,7 +580,9 @@ async def cmd_help(message: Message):
         "⚙️ Пример 2:\n"
         "«Сделай рекламный пост для курса по веб-дизайну. Старт 15 числа, скидка 30% до конца недели»\n\n"
         "👉 Узнать оставшиеся лимиты — команда /balance\n"
-        "🕘 /history — история ваших постов"
+        "🕘 /history — история ваших постов\n"
+        "👥 Приглашать друзей — ссылка в /balance\n"
+        "🎁 /promo <КОД> — активировать промокод"
     )
     await message.answer(help_text, reply_markup=get_main_keyboard(message.from_user.id))
 
@@ -585,7 +617,8 @@ async def cmd_balance(message: Message):
         "💳 <b>Твой профиль и лимиты:</b>\n\n"
         f"👤 Пользователь: {username}\n"
         f"📋 Статус: {status_text}{sub_text}\n"
-        f"📊 Осталось генераций: {limit_text}\n\n"
+        f"📊 Осталось генераций: {limit_text}\n"
+        f"👥 Приглашай друзей и получай +1 генерацию за каждого: {_referral_link(user['user_id'])}\n\n"
         "⏳ Лимиты обновляются каждые 24 часа."
     )
     await message.answer(balance_text, reply_markup=get_balance_keyboard(message.from_user.id))
@@ -623,7 +656,8 @@ async def cb_balance(callback: CallbackQuery):
         "💳 <b>Твой профиль и лимиты:</b>\n\n"
         f"👤 Пользователь: {username}\n"
         f"📋 Статус: {status_text}{sub_text}\n"
-        f"📊 Осталось генераций: {limit_text}\n\n"
+        f"📊 Осталось генераций: {limit_text}\n"
+        f"👥 Приглашай друзей и получай +1 генерацию за каждого: {_referral_link(user['user_id'])}\n\n"
         "⏳ Лимиты обновляются каждые 24 часа."
     )
     try:
@@ -644,7 +678,9 @@ async def cb_help(callback: CallbackQuery):
         "⚙️ Пример 2:\n"
         "«Сделай рекламный пост для курса по веб-дизайну. Старт 15 числа, скидка 30% до конца недели»\n\n"
         "👉 Узнать оставшиеся лимиты — команда /balance\n"
-        "🕘 /history — история ваших постов"
+        "🕘 /history — история ваших постов\n"
+        "👥 Приглашать друзей — ссылка в /balance\n"
+        "🎁 /promo <КОД> — активировать промокод"
     )
     try:
         await callback.message.edit_text(help_text, reply_markup=get_main_keyboard(callback.from_user.id))
@@ -737,6 +773,85 @@ async def successful_payment(message: Message):
         "Спасибо за покупку! 🚀",
         reply_markup=get_main_keyboard(target_user_id),
     )
+
+
+@router.message(Command("promo"))
+async def cmd_promo(message: Message):
+    """Админ: /promo КОД ДНИ [ЛИМИТ] — создать. Любой юзер: /promo КОД — активировать."""
+    await get_or_create_user(message.from_user.id, message.from_user.username)
+    args = message.text.split() if message.text else []
+
+    if message.from_user.id == ADMIN_ID and len(args) >= 3:
+        code = args[1].strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code):
+            await message.answer("⚠️ Код: от 3 до 32 символов, латиница, цифры, _ и -.")
+            return
+        try:
+            days = int(args[2])
+            activations_limit = int(args[3]) if len(args) > 3 else 0
+        except ValueError:
+            await message.answer("Использование (админ): /promo КОД ДНИ [ЛИМИТ]")
+            return
+        if not (1 <= days <= 365) or activations_limit < 0:
+            await message.answer("⚠️ Дни: от 1 до 365, лимит: 0 (безлимит) или больше.")
+            return
+
+        created = await create_promo_code(code, days, message.from_user.id, activations_limit)
+        if not created:
+            await message.answer(f"⚠️ Промокод <code>{escape(code)}</code> уже существует.")
+            return
+        limit_text = f"лимит активаций: {activations_limit}" if activations_limit else "безлимитный"
+        await message.answer(
+            f"✅ Промокод создан: <code>{escape(code)}</code>\n"
+            f"Дней подписки: {days}\n"
+            f"Активаций: {limit_text}"
+        )
+        return
+
+    if len(args) != 2:
+        await message.answer("Использование: /promo <КОД>")
+        return
+
+    status, days = await activate_promo_code(args[1], message.from_user.id)
+    if status == "ok":
+        await message.answer(
+            f"✅ <b>Промокод активирован!</b>\n\n"
+            f"Подписка: +{days} дн.\n"
+            f"Генераций в сутки: 10\n\n"
+            "Срок действия смотри в /balance.",
+            reply_markup=get_main_keyboard(message.from_user.id),
+        )
+    elif status == "already":
+        await message.answer("ℹ️ Этот промокод уже был активирован на вашем аккаунте.")
+    elif status == "exhausted":
+        await message.answer("⚠️ Лимит активаций этого промокода исчерпан.")
+    elif status == "inactive":
+        await message.answer("⚠️ Этот промокод отключён.")
+    else:
+        await message.answer("⚠️ Промокод не найден. Проверьте написание.")
+
+
+@router.message(Command("promocodes"))
+async def cmd_promocodes(message: Message):
+    """Список промокодов для админа."""
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Доступ запрещен.")
+        return
+
+    promos = await get_promo_codes(limit=20)
+    if not promos:
+        await message.answer("Промокодов пока нет. Создать: /promo КОД ДНИ [ЛИМИТ]")
+        return
+
+    lines = ["🎁 <b>Промокоды:</b>\n"]
+    for promo in promos:
+        limit_text = str(promo["activations_limit"]) if promo["activations_limit"] else "∞"
+        lines.append(
+            f"<code>{escape(promo['code'])}</code> — {promo['days']} дн., "
+            f"активаций: {promo['activations_count']}/{limit_text}, "
+            f"активен: {'да' if promo['is_active'] else 'нет'}"
+        )
+    await message.answer("\n".join(lines))
 
 
 @router.message(Command("refund"))
@@ -927,6 +1042,10 @@ async def _regenerate_post_locked(
         )
         return
 
+    is_free = callback.from_user.id != ADMIN_ID and not await has_active_subscription(
+        callback.from_user.id
+    )
+
     if mode == "another":
         model_prompt = (
             "Создай другой вариант поста на эту же тему: другой заголовок, "
@@ -962,7 +1081,7 @@ async def _regenerate_post_locked(
 
     try:
         raw_post = await _generate_with_model(model_prompt)
-        new_post = prepare_post_text(raw_post)
+        new_post = _with_footer(prepare_post_text(raw_post), is_free)
     except Exception as e:
         try:
             await waiting_msg.delete()
@@ -1083,7 +1202,7 @@ async def cb_post_download(callback: CallbackQuery):
     )
 
 
-async def _create_post_for_message(message: Message, user: dict) -> None:
+async def _create_post_for_message(message: Message, user: dict, is_free: bool) -> None:
 
     waiting_msg = await message.answer(
         "⏳ <b>Генерирую пост...</b>\n"
@@ -1093,7 +1212,10 @@ async def _create_post_for_message(message: Message, user: dict) -> None:
     start_time = time.time()
 
     try:
-        generated_post = prepare_post_text(await _generate_with_model(message.text))
+        generated_post = _with_footer(
+            prepare_post_text(await _generate_with_model(message.text)),
+            is_free,
+        )
 
         generation_time = round(time.time() - start_time, 1)
 
@@ -1105,6 +1227,27 @@ async def _create_post_for_message(message: Message, user: dict) -> None:
             reply_markup=get_post_actions_keyboard(post_id, generated_post),
         )
         await reduce_generation(message.from_user.id)
+
+        try:
+            referrer_id = await claim_referral_reward(message.from_user.id)
+            if referrer_id:
+                await add_generations(referrer_id, 1)
+                await add_generations(message.from_user.id, 1)
+                try:
+                    invited_name = (
+                        f"@{message.from_user.username}"
+                        if message.from_user.username
+                        else "новый пользователь"
+                    )
+                    await message.bot.send_message(
+                        referrer_id,
+                        f"🎉 <b>+1 генерация!</b>\n"
+                        f"Пользователь {invited_name} сделал первую генерацию по вашей ссылке.",
+                    )
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"Ошибка реферального бонуса: {e}")
 
         try:
             await waiting_msg.delete()
@@ -1176,6 +1319,10 @@ async def handle_generate_post(message: Message):
             )
             return
 
+    is_free = message.from_user.id != ADMIN_ID and not await has_active_subscription(
+        message.from_user.id
+    )
+
     user_lock = _get_user_generation_lock(message.from_user.id)
     if user_lock.locked():
         await message.answer(
@@ -1189,4 +1336,4 @@ async def handle_generate_post(message: Message):
                 f"⏳ <b>Кулдаун:</b> подождите ещё {remaining} сек. перед следующей генерацией."
             )
             return
-        await _create_post_for_message(message, user)
+        await _create_post_for_message(message, user, is_free)
